@@ -69,7 +69,15 @@ export async function POST(req: Request) {
     const targetDriverType = DriverFactory.detectType(targetConfig);
     const isSupabaseToSupabase = sourceType === 'supabase' && targetType === 'supabase';
     // Supabase → plain PostgreSQL needs platform roles/extensions and pg17→pg15 sanitising.
-    const mode: MigrationMode = sourceType === 'supabase' && targetType !== 'supabase' ? 'supabase-to-postgres' : 'same-engine';
+    // A plain-Postgres source can request the same preparation explicitly with mode=supabase-to-postgres
+    // (useful when restoring a Supabase dump into a non-Supabase target).
+    const requestedMode = body.mode === 'supabase-to-postgres' ? 'supabase-to-postgres' : undefined;
+    const mode: MigrationMode =
+        requestedMode ?? (sourceType === 'supabase' && targetType !== 'supabase' ? 'supabase-to-postgres' : 'same-engine');
+
+    if (mode === 'supabase-to-postgres' && sourceDriverType !== 'postgres') {
+        return NextResponse.json({ error: 'supabase-to-postgres mode requires a PostgreSQL source' }, { status: 400 });
+    }
 
     if (sourceDriverType !== targetDriverType) {
         return NextResponse.json(
