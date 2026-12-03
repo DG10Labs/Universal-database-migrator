@@ -1,57 +1,76 @@
-import { IDatabaseDriver, ConnectionConfig, MigrationOptions, MigrationArtifacts } from './interface';
-import { spawn } from 'child_process';
+import { IDatabaseDriver, ConnectionConfig, MigrationOptions, MigrationArtifacts, ConnectionStatus } from './interface';
 import os from 'os';
 import path from 'path';
 import fs from 'fs/promises';
 import { getBinaryPath } from '@/lib/utils/binaries';
+import { run, runToFile, runWithFileInput } from '@/lib/utils/shell';
+
+/** SQLite is addressed by file path; reject values that a CLI would read as flags. */
+function resolveDbPath(config: ConnectionConfig, fallback: string): string {
+    const raw = config.connectionString || config.database || fallback;
+    const value = raw.replace(/^sqlite:\/\//, '').replace(/^sqlite:/, '');
+    if (!value || value.startsWith('-') || value.includes('\u0000')) {
+        throw new Error('Invalid SQLite database path');
+    }
+    return value;
+}
 
 export class SQLiteDriver implements IDatabaseDriver {
-    private async spawnAsync(command: string, options: any, onLog: (data: string) => void) {
-        return new Promise<void>((resolve, reject) => {
-            const proc = spawn(command, { ...options, shell: true });
-            proc.stdout.on('data', (data) => onLog(data.toString()));
-            proc.stderr.on('data', (data) => onLog(data.toString()));
-            proc.on('close', (code) => code === 0 ? resolve() : reject(new Error(`Command failed with code ${code}`)));
-            proc.on('error', reject);
-        });
-    }
-
-    async testConnection(config: ConnectionConfig) {
+    async testConnection(config: ConnectionConfig): Promise<ConnectionStatus> {
         try {
-            const sqlitePath = await getBinaryPath('sqlite3');
-            const dbPath = config.connectionString || config.database || 'local.db';
-            await this.spawnAsync(`${sqlitePath} "${dbPath}" "SELECT 1"`, {}, () => {});
+            const dbPath = resolveDbPath(config, 'local.db');
+            const bin = await getBinaryPath('sqlite3');
+            const result = await run(bin, [dbPath, 'SELECT 1'], { timeoutMs: 10_000 });
+            if (result.code !== 0) {
+                return { success: false, message: (result.stderr || result.stdout).trim().slice(0, 400) };
+            }
             return { success: true, message: `Connected to SQLite file: ${dbPath}` };
-        } catch (e: any) {
-            return { success: false, message: e.message };
+        } catch (error) {
+            return { success: false, message: error instanceof Error ? error.message : String(error) };
         }
     }
 
     async dump(config: ConnectionConfig, options: MigrationOptions): Promise<MigrationArtifacts> {
         const { onProgress, onLog, signal } = options;
-        const tmpDir = path.join(os.tmpdir(), `sqlite_dump_${Date.now()}`);
-        await fs.mkdir(tmpDir, { recursive: true });
+        const dbPath = resolveDbPath(config, 'local.db');
+        const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'udm-sqlite-'));
+        await fs.chmod(tempDir, 0o700);
+        const dataFile = path.join(tempDir, 'dump.sql');
 
-        const dataFile = path.join(tmpDir, 'dump.sql');
-        const sqlitePath = await getBinaryPath('sqlite3');
-        const dbPath = config.connectionString || config.database || 'local.db';
-
-        onProgress(40, "Dumping SQLite Database...");
-        await this.spawnAsync(`${sqlitePath} "${dbPath}" ".dump" > "${dataFile}"`, { signal }, onLog);
-
-        return { dataFile, tempDir: tmpDir };
+        const bin = await getBinaryPath('sqlite3');
+        onProgress(40, 'Dumping SQLite database...');
+        const result = await runToFile(bin, [dbPath, '.dump'], dataFile, { signal, onLog });
+        if (result.code !== 0) {
+            throw new Error(`sqlite3 .dump failed with code ${result.code}: ${result.stderr.slice(-800)}`);
+        }
+        return { dataFile, tempDir };
     }
 
     async restore(config: ConnectionConfig, artifacts: MigrationArtifacts, options: MigrationOptions): Promise<void> {
         const { onProgress, onLog, signal } = options;
-        const sqlitePath = await getBinaryPath('sqlite3');
-        const dbPath = config.connectionString || config.database || 'target.db';
+        const dbPath = resolveDbPath(config, 'target.db');
+        if (!artifacts.dataFile) return;
 
-        if (artifacts.dataFile) {
-            onProgress(80, "Restoring SQLite Database (ignoring FK constraints)...");
-            const restoreCmd = `(echo "PRAGMA foreign_keys = OFF;"; cat "${artifacts.dataFile}"; echo "PRAGMA foreign_keys = ON;") | ${sqlitePath} "${dbPath}"`;
-            await this.spawnAsync(restoreCmd, { signal }, onLog);
+        const body = await fs.readFile(artifacts.dataFile, 'utf8');
+        const staged = path.join(artifacts.tempDir, 'restore.sql');
+        await fs.writeFile(staged, `PRAGMA foreign_keys = OFF;\n${body}\nPRAGMA foreign_keys = ON;\n`, { mode: 0o600 });
+
+        const bin = await getBinaryPath('sqlite3');
+        onProgress(80, 'Restoring SQLite database (FK checks disabled)...');
+        const result = await runWithFileInput(bin, [dbPath], staged, { signal, onLog });
+        if (result.code !== 0) {
+            throw new Error(`sqlite3 restore failed with code ${result.code}: ${result.stderr.slice(-800)}`);
         }
+    }
+
+    async query(config: ConnectionConfig, sql: string, options: { signal?: AbortSignal } = {}): Promise<string> {
+        const dbPath = resolveDbPath(config, 'local.db');
+        const bin = await getBinaryPath('sqlite3');
+        const result = await run(bin, ['-separator', '\t', dbPath, sql], { signal: options.signal });
+        if (result.code !== 0) {
+            throw new Error(`Query failed: ${(result.stderr || result.stdout).trim().slice(0, 400)}`);
+        }
+        return result.stdout;
     }
 
     async cleanup(artifacts: MigrationArtifacts): Promise<void> {

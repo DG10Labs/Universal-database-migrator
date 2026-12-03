@@ -1,231 +1,232 @@
 import { NextResponse } from 'next/server';
+import { createHash } from 'crypto';
 import { patchProjectConfig, fetchProjectConfig } from '@/lib/migration-steps/settings';
 import { migrateDatabase } from '@/lib/migration-steps/database';
-import { ConnectionConfig } from '@/lib/drivers/interface';
+import { ConnectionConfig, MigrationMode } from '@/lib/drivers/interface';
 import { DriverFactory } from '@/lib/drivers/factory';
 import { syncStorage } from '@/lib/migration-steps/storage';
 import { migrateEdgeFunctions } from '@/lib/migration-steps/edge-functions';
+import { parseConnectionString, redact, assertProjectRef, assertRegion, ValidationError } from '@/lib/utils/validate';
 import fs from 'fs/promises';
 import path from 'path';
 import os from 'os';
 
-export async function POST(req: Request) {
-    try {
-        const body = await req.json();
-
-        const {
-            // Universal fields
-            sourceType = 'supabase',
-            targetType = 'supabase',
-            sourceConnectionString,
-            targetConnectionString,
-            // Supabase-specific fields
-            sourcePat,
-            targetPat,
-            sourceProject,
-            sourceRegion,
-            sourceDbPassword,
-            sourceServiceRole,
-            targetProject,
-            targetRegion,
-            targetDbPassword,
-            targetServiceRole,
-            resume
-        } = body;
-
-        // --- Build ConnectionConfig objects based on type ---
-        let sourceConfig: ConnectionConfig;
-        let targetConfig: ConnectionConfig;
-
-        if (sourceType === 'supabase') {
-            if (!sourcePat || !sourceProject || !sourceRegion || !sourceDbPassword) {
-                return NextResponse.json({ error: 'Missing required Source Supabase fields (PAT, Project Ref, Region, DB Password)' }, { status: 400 });
-            }
-            sourceConfig = {
-                projectRef: sourceProject,
-                region: sourceRegion,
-                password: sourceDbPassword,
-                pat: sourcePat,
-            };
-        } else {
-            if (!sourceConnectionString) {
-                return NextResponse.json({ error: 'Missing Source connection string' }, { status: 400 });
-            }
-            sourceConfig = { connectionString: sourceConnectionString };
-        }
-
-        if (targetType === 'supabase') {
-            if (!targetPat || !targetProject || !targetRegion || !targetDbPassword) {
-                return NextResponse.json({ error: 'Missing required Target Supabase fields (PAT, Project Ref, Region, DB Password)' }, { status: 400 });
-            }
-            targetConfig = {
-                projectRef: targetProject,
-                region: targetRegion,
-                password: targetDbPassword,
-                pat: targetPat,
-            };
-        } else {
-            if (!targetConnectionString) {
-                return NextResponse.json({ error: 'Missing Target connection string' }, { status: 400 });
-            }
-            targetConfig = { connectionString: targetConnectionString };
-        }
-
-        // Determine driver types for feature gating
-        const sourceDriverType = DriverFactory.detectType(sourceConfig);
-        const targetDriverType = DriverFactory.detectType(targetConfig);
-        const isSupabaseToSupabase = sourceType === 'supabase' && targetType === 'supabase';
-
-        // Initialize progress stream
-        const encoder = new TextEncoder();
-        const stream = new ReadableStream({
-            async start(controller) {
-                const emit = (progress: number, message: string) => {
-                    const data = JSON.stringify({ progress, message });
-                    controller.enqueue(encoder.encode(`data: ${data}\n\n`));
-                };
-
-                const emitLog = (logChunk: string) => {
-                    // Redact passwords from postgresql://, mysql:// and other URI formats
-                    let safeLog = logChunk;
-                    
-                    // Redact postgresql://user:PASSWORD@host
-                    safeLog = safeLog.replace(/(postgresql:\/\/[^:]+:)[^@]+(@)/gi, '$1***$2');
-                    // Redact postgres://user:PASSWORD@host
-                    safeLog = safeLog.replace(/(postgres:\/\/[^:]+:)[^@]+(@)/gi, '$1***$2');
-                    // Redact mysql://user:PASSWORD@host
-                    safeLog = safeLog.replace(/(mysql:\/\/[^:]+:)[^@]+(@)/gi, '$1***$2');
-                    // Redact PGPASSWORD=value
-                    safeLog = safeLog.replace(/PGPASSWORD=[^\s]+/g, 'PGPASSWORD=***');
-                    // Redact MYSQL_PWD=value
-                    safeLog = safeLog.replace(/MYSQL_PWD=[^\s]+/g, 'MYSQL_PWD=***');
-                    // Redact SUPABASE_ACCESS_TOKEN=value
-                    safeLog = safeLog.replace(/SUPABASE_ACCESS_TOKEN=[^\s]+/g, 'SUPABASE_ACCESS_TOKEN=***');
-                    // Redact -pPASSWORD (MySQL CLI flag) - but not -P (port flag)
-                    safeLog = safeLog.replace(/-p(?![\s])[^\s]+/g, '-p***');
-                    // Redact --password=PASSWORD
-                    safeLog = safeLog.replace(/--password=[^\s]+/gi, '--password=***');
-
-                    const data = JSON.stringify({ log: safeLog });
-                    controller.enqueue(encoder.encode(`data: ${data}\n\n`));
-                };
-
-                try {
-                    const signal = req.signal;
-                    const stateKey = sourceConfig.projectRef || sourceConfig.connectionString?.slice(0, 20) || 'src';
-                    const targetKey = targetConfig.projectRef || targetConfig.connectionString?.slice(0, 20) || 'tgt';
-                    const stateFile = path.join(os.tmpdir(), `migration_state_${Buffer.from(stateKey).toString('base64url').slice(0, 16)}_${Buffer.from(targetKey).toString('base64url').slice(0, 16)}.json`);
-                    let completedSteps: string[] = [];
-
-                    if (resume) {
-                        try {
-                            const data = await fs.readFile(stateFile, 'utf-8');
-                            completedSteps = JSON.parse(data);
-                        } catch (e) { }
-                    } else {
-                        await fs.rm(stateFile, { force: true }).catch(() => { });
-                    }
-
-                    const markCompleted = async (step: string) => {
-                        if (!completedSteps.includes(step)) {
-                            completedSteps.push(step);
-                            await fs.writeFile(stateFile, JSON.stringify(completedSteps));
-                        }
-                    };
-
-                    // 1. Authenticating & Fetching Settings (Supabase-to-Supabase only)
-                    if (isSupabaseToSupabase) {
-                        if (!completedSteps.includes('settings')) {
-                            emit(10, "Fetching Source Project Settings...");
-                            const sourceSettings = await fetchProjectConfig(sourcePat!, sourceProject!);
-
-                            if (signal.aborted) throw new Error("Migration aborted by user");
-                            emit(20, "Patching Target Project Settings...");
-                            try {
-                                await patchProjectConfig(targetPat!, targetProject!, sourceSettings);
-                            } catch (e: any) {
-                                console.warn('Non-fatal: Config patch failed. Continuing migration...', e.message);
-                                emit(20, `Settings sync skipped (Non-fatal warning)`);
-                            }
-                            await markCompleted('settings');
-                        } else {
-                            emit(20, "Skipping Settings Sync (Already completed in prior run)");
-                        }
-                    } else {
-                        emit(10, `Cross-engine migration: ${sourceDriverType} → ${targetDriverType}. Skipping Supabase settings sync.`);
-                        await markCompleted('settings');
-                    }
-
-                    // 2 & 3. Migrating Database Roles, Schema & Data
-                    if (!completedSteps.includes('database')) {
-                        if (signal.aborted) throw new Error("Migration aborted by user");
-
-                        await migrateDatabase(
-                            sourceConfig,
-                            targetConfig,
-                            { onProgress: emit, onLog: emitLog, signal }
-                        );
-                        await markCompleted('database');
-                    } else {
-                        emit(70, "Skipping Database Sync (Already completed in prior run)");
-                    }
-
-                    // 4. Synchronizing Storage (Supabase-to-Supabase only)
-                    if (isSupabaseToSupabase) {
-                        if (!completedSteps.includes('storage')) {
-                            if (signal.aborted) throw new Error("Migration aborted by user");
-                            emit(80, "Synchronizing Storage Buckets & Files...");
-                            await syncStorage(sourceProject!, targetProject!, sourceServiceRole!, targetServiceRole!, emit, signal);
-                            await markCompleted('storage');
-                        } else {
-                            emit(90, "Skipping Storage Sync (Already completed in prior run)");
-                        }
-                    } else {
-                        emit(85, "Storage sync skipped (only available for Supabase-to-Supabase migrations).");
-                        await markCompleted('storage');
-                    }
-
-                    // 5. Deploying Edge Functions (Supabase-to-Supabase only)
-                    if (isSupabaseToSupabase) {
-                        if (!completedSteps.includes('edge_functions')) {
-                            if (signal.aborted) throw new Error("Migration aborted by user");
-                            emit(95, "Deploying Edge Functions...");
-                            try {
-                                await migrateEdgeFunctions(sourcePat!, targetPat!, sourceProject!, targetProject!, emit, emitLog, signal);
-                            } catch (e: any) {
-                                console.warn('Non-fatal: Edge function migration failed. Continuing...', e.message);
-                                emit(95, `Edge Functions skipped (Non-fatal error)`);
-                            }
-                            await markCompleted('edge_functions');
-                        } else {
-                            emit(95, "Skipping Edge Functions (Already completed in prior run)");
-                        }
-                    } else {
-                        emit(95, "Edge Functions skipped (only available for Supabase-to-Supabase migrations).");
-                        await markCompleted('edge_functions');
-                    }
-
-                    emit(100, "Migration Completed Successfully");
-                    await fs.rm(stateFile, { force: true }).catch(() => { });
-                    controller.close();
-                } catch (error: any) {
-                    const errData = JSON.stringify({ error: error.message || 'Migration failed' });
-                    controller.enqueue(encoder.encode(`data: ${errData}\n\n`));
-                    controller.close();
-                }
-            }
-        });
-
-        return new Response(stream, {
-            headers: {
-                'Content-Type': 'text/event-stream',
-                'Cache-Control': 'no-cache',
-                Connection: 'keep-alive',
-            },
-        });
-
-    } catch (error) {
-        console.error('Migration API Error:', error);
-        return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
+function parseBodyConnection(value: unknown, label: string): ConnectionConfig {
+    if (typeof value !== 'string' || value.length === 0) {
+        throw new ValidationError(`${label} connection string is required`);
     }
+    // Validate now so a malformed or hostile URI is rejected before any process starts.
+    parseConnectionString(value, ['postgres', 'postgresql', 'mysql', 'mysql2']);
+    return { connectionString: value };
+}
+
+function supabaseConfig(body: Record<string, unknown>, prefix: 'source' | 'target'): ConnectionConfig {
+    const projectRef = assertProjectRef(body[`${prefix}Project`]);
+    const region = assertRegion(body[`${prefix}Region`]);
+    const password = body[`${prefix}DbPassword`];
+    if (typeof password !== 'string' || password.length === 0) {
+        throw new ValidationError(`${prefix} database password is required`);
+    }
+    const pat = body[`${prefix}Pat`];
+    return {
+        projectRef,
+        region,
+        password,
+        pat: typeof pat === 'string' && pat.length > 0 ? pat : undefined,
+    };
+}
+
+/** Stable, non-reversible key for the resume state file (never the connection string itself). */
+function stateKey(...parts: Array<string | undefined>): string {
+    return createHash('sha256').update(parts.filter(Boolean).join('\u0000')).digest('hex').slice(0, 32);
+}
+
+export async function POST(req: Request) {
+    let body: Record<string, unknown>;
+    try {
+        body = (await req.json()) as Record<string, unknown>;
+    } catch {
+        return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 });
+    }
+
+    const sourceType = String(body.sourceType ?? 'supabase');
+    const targetType = String(body.targetType ?? 'supabase');
+    const resume = Boolean(body.resume);
+
+    let sourceConfig: ConnectionConfig;
+    let targetConfig: ConnectionConfig;
+    try {
+        sourceConfig = sourceType === 'supabase' ? supabaseConfig(body, 'source') : parseBodyConnection(body.sourceConnectionString, 'Source');
+        targetConfig = targetType === 'supabase' ? supabaseConfig(body, 'target') : parseBodyConnection(body.targetConnectionString, 'Target');
+    } catch (error) {
+        if (error instanceof ValidationError) {
+            return NextResponse.json({ error: error.message }, { status: 400 });
+        }
+        return NextResponse.json({ error: error instanceof Error ? error.message : 'Invalid request' }, { status: 400 });
+    }
+
+    const sourceDriverType = DriverFactory.detectType(sourceConfig);
+    const targetDriverType = DriverFactory.detectType(targetConfig);
+    const isSupabaseToSupabase = sourceType === 'supabase' && targetType === 'supabase';
+    // Supabase → plain PostgreSQL needs platform roles/extensions and pg17→pg15 sanitising.
+    const mode: MigrationMode = sourceType === 'supabase' && targetType !== 'supabase' ? 'supabase-to-postgres' : 'same-engine';
+
+    if (sourceDriverType !== targetDriverType) {
+        return NextResponse.json(
+            { error: `Cross-dialect migrations (${sourceDriverType} to ${targetDriverType}) are not supported.` },
+            { status: 400 },
+        );
+    }
+
+    const encoder = new TextEncoder();
+    const stream = new ReadableStream({
+        async start(controller) {
+            const emit = (progress: number, message: string) => {
+                controller.enqueue(encoder.encode(`data: ${JSON.stringify({ progress, message })}\n\n`));
+            };
+            const emitLog = (chunk: string) => {
+                controller.enqueue(encoder.encode(`data: ${JSON.stringify({ log: redact(chunk) })}\n\n`));
+            };
+
+            try {
+                const signal = req.signal;
+                const key = stateKey(
+                    sourceConfig.projectRef ?? sourceConfig.connectionString,
+                    targetConfig.projectRef ?? targetConfig.connectionString,
+                );
+                const stateFile = path.join(os.tmpdir(), `udm_state_${key}.json`);
+                let completedSteps: string[] = [];
+
+                if (resume) {
+                    try {
+                        completedSteps = JSON.parse(await fs.readFile(stateFile, 'utf-8')) as string[];
+                    } catch {
+                        completedSteps = [];
+                    }
+                } else {
+                    await fs.rm(stateFile, { force: true }).catch(() => {});
+                }
+
+                const markCompleted = async (step: string) => {
+                    if (!completedSteps.includes(step)) {
+                        completedSteps.push(step);
+                        await fs.writeFile(stateFile, JSON.stringify(completedSteps), { mode: 0o600 });
+                    }
+                };
+
+                if (isSupabaseToSupabase) {
+                    if (!completedSteps.includes('settings')) {
+                        emit(10, 'Fetching source project settings...');
+                        const sourceSettings = await fetchProjectConfig(sourceConfig.pat!, sourceConfig.projectRef!);
+                        if (signal.aborted) throw new Error('Migration aborted by user');
+                        emit(20, 'Patching target project settings...');
+                        try {
+                            await patchProjectConfig(targetConfig.pat!, targetConfig.projectRef!, sourceSettings);
+                        } catch (error) {
+                            const message = error instanceof Error ? error.message : String(error);
+                            console.warn('Non-fatal: settings patch failed', message);
+                            emit(20, 'Settings sync skipped (non-fatal)');
+                        }
+                        await markCompleted('settings');
+                    } else {
+                        emit(20, 'Skipping settings sync (already completed in a prior run)');
+                    }
+                } else {
+                    emit(10, `Cross-engine migration ${sourceDriverType} → ${targetDriverType}: skipping Supabase settings sync.`);
+                    await markCompleted('settings');
+                }
+
+                if (!completedSteps.includes('database')) {
+                    if (signal.aborted) throw new Error('Migration aborted by user');
+                    const result = await migrateDatabase(sourceConfig, targetConfig, {
+                        onProgress: emit,
+                        onLog: emitLog,
+                        signal,
+                        mode,
+                    });
+                    const mismatches = result.verification.mismatches;
+                    emit(93, `Row counts: ${result.verification.tables.length} tables compared, ${mismatches.length} mismatch(es)`);
+                    for (const table of result.verification.tables) {
+                        emitLog(
+                            `[verify] ${table.schema}.${table.table}: source=${table.source ?? 'missing'} target=${table.target ?? 'missing'} ${table.match ? 'OK' : 'MISMATCH'}\n`,
+                        );
+                    }
+                    for (const sequence of result.verification.sequences) {
+                        emitLog(
+                            `[verify] sequence ${sequence.schema}.${sequence.sequence}: source=${sequence.source} target=${sequence.target} ${sequence.match ? 'OK' : 'MISMATCH'}\n`,
+                        );
+                    }
+                    await markCompleted('database');
+                } else {
+                    emit(70, 'Skipping database sync (already completed in a prior run)');
+                }
+
+                if (isSupabaseToSupabase) {
+                    if (!completedSteps.includes('storage')) {
+                        if (signal.aborted) throw new Error('Migration aborted by user');
+                        emit(80, 'Synchronizing storage buckets and files...');
+                        await syncStorage(
+                            sourceConfig.projectRef!,
+                            targetConfig.projectRef!,
+                            body.sourceServiceRole as string,
+                            body.targetServiceRole as string,
+                            emit,
+                            signal,
+                        );
+                        await markCompleted('storage');
+                    } else {
+                        emit(90, 'Skipping storage sync (already completed in a prior run)');
+                    }
+                } else {
+                    emit(85, 'Storage sync skipped (Supabase-to-Supabase only).');
+                    await markCompleted('storage');
+                }
+
+                if (isSupabaseToSupabase) {
+                    if (!completedSteps.includes('edge_functions')) {
+                        if (signal.aborted) throw new Error('Migration aborted by user');
+                        emit(95, 'Deploying edge functions...');
+                        try {
+                            await migrateEdgeFunctions(
+                                sourceConfig.pat!,
+                                targetConfig.pat!,
+                                sourceConfig.projectRef!,
+                                targetConfig.projectRef!,
+                                emit,
+                                emitLog,
+                                signal,
+                            );
+                        } catch (error) {
+                            const message = error instanceof Error ? error.message : String(error);
+                            console.warn('Non-fatal: edge function migration failed', message);
+                            emit(95, 'Edge functions skipped (non-fatal error)');
+                        }
+                        await markCompleted('edge_functions');
+                    } else {
+                        emit(95, 'Skipping edge functions (already completed in a prior run)');
+                    }
+                } else {
+                    emit(95, 'Edge functions skipped (Supabase-to-Supabase only).');
+                    await markCompleted('edge_functions');
+                }
+
+                emit(100, 'Migration completed successfully — row counts and sequences verified');
+                await fs.rm(stateFile, { force: true }).catch(() => {});
+                controller.close();
+            } catch (error) {
+                const message = redact(error instanceof Error ? error.message : 'Migration failed');
+                controller.enqueue(encoder.encode(`data: ${JSON.stringify({ error: message })}\n\n`));
+                controller.close();
+            }
+        },
+    });
+
+    return new Response(stream, {
+        headers: {
+            'Content-Type': 'text/event-stream',
+            'Cache-Control': 'no-cache, no-store',
+            Connection: 'keep-alive',
+            'X-Accel-Buffering': 'no',
+        },
+    });
 }

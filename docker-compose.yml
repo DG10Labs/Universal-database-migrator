@@ -1,15 +1,20 @@
-version: '3.8'
-
 services:
   db-migrator:
-    image: ghcr.io/dg10-agency/universal-database-migrator-by-dg10.agency:main
+    # Canonical image published by .github/workflows/deploy.yml (IMAGE_NAME).
+    # The previous value (ghcr.io/dg10-agency/universal-database-migrator-by-dg10.agency:main)
+    # stopped receiving builds after the repository was renamed to DG10Labs/...
+    image: ghcr.io/dg10labs/universal-database-migrator:latest
     container_name: universal-db-migrator
     restart: always
     ports:
       - "3003:3000"
     environment:
       - NODE_ENV=production
-      # Add any custom ENV vars here if needed
+      # Required. The app fails closed (HTTP 503) without a credential.
+      # Use UDM_ADMIN_TOKEN for API clients, or UDM_BASIC_USER + UDM_BASIC_PASS for the browser UI.
+      - UDM_ADMIN_TOKEN=${UDM_ADMIN_TOKEN:-}
+      - UDM_BASIC_USER=${UDM_BASIC_USER:-}
+      - UDM_BASIC_PASS=${UDM_BASIC_PASS:-}
     networks:
       - edge
     labels:

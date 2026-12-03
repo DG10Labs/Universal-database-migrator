@@ -63,6 +63,43 @@ UDM acts as a smart orchestrator for your host machine's native database tools. 
 
 ---
 
+## 🔐 Authentication (required — the app fails closed)
+
+Every page and API route is behind `src/middleware.ts`. If no credential is configured the app
+answers **HTTP 503** instead of serving traffic, because an unauthenticated migrator is a remote
+shell: it accepts a connection string and runs `pg_dump`/`psql` against it.
+
+Set **one** of these before starting:
+
+```bash
+# Bearer token (API clients, curl)
+UDM_ADMIN_TOKEN=<long-random-string>
+
+# or HTTP Basic (browser shows a login prompt)
+UDM_BASIC_USER=<user>
+UDM_BASIC_PASS=<long-random-password>
+```
+
+```bash
+curl -H "Authorization: Bearer $UDM_ADMIN_TOKEN" https://your-host/api/check-dependencies
+```
+
+Notes:
+
+- Values from the request are validated (`src/lib/utils/validate.ts`) and every binary is spawned
+  with `argv` arrays and `shell: false` (`src/lib/utils/shell.ts`), so a hostile connection string
+  or project ref cannot execute commands.
+- Restores run with `psql -v ON_ERROR_STOP=1` and a single transaction; a failed statement aborts
+  the migration instead of reporting success.
+- After a restore the migrator compares **per-table row counts and sequence values** between source
+  and target. Any mismatch fails the run and names the tables.
+- Supabase → plain PostgreSQL is a first-class mode: platform roles (`anon`, `authenticated`,
+  `service_role`, `authenticator`), the `extensions` schema and `uuid-ossp`/`pgcrypto` are created
+  on the target, `auth`/`storage` data is copied (bcrypt hashes included), and pg_dump 17 output is
+  sanitised for PostgreSQL 15/16 targets.
+
+---
+
 ## 💻 Quick Start Guide
 
 ### 1. Prerequisites

@@ -1,163 +1,375 @@
-import { IDatabaseDriver, ConnectionConfig, MigrationOptions, MigrationArtifacts } from './interface';
-import { exec, spawn } from 'child_process';
-import util from 'util';
+import { IDatabaseDriver, ConnectionConfig, MigrationOptions, MigrationArtifacts, ConnectionStatus } from './interface';
 import os from 'os';
 import path from 'path';
 import fs from 'fs/promises';
 import { getBinaryPath } from '@/lib/utils/binaries';
+import { run, runOrThrow, CommandError } from '@/lib/utils/shell';
+import { assertHost, assertPort, assertIdentifier, assertProjectRef, assertRegion, parseConnectionString } from '@/lib/utils/validate';
 
-const execAsync = util.promisify(exec);
+/** Schemas that belong to the Supabase platform, not to the application, and must not be copied. */
+export const SUPABASE_INTERNAL_SCHEMAS = [
+    'supabase_migrations',
+    'supabase_functions',
+    'pgbouncer',
+    'graphql',
+    'graphql_public',
+    'graphql_public',
+    'realtime',
+    'vault',
+    'net',
+    'cron',
+    '_analytics',
+    '_realtime',
+    '_supavisor',
+    'pgsodium',
+    'pgsodium_masks',
+];
+
+interface PgConnection {
+    host: string;
+    port: number;
+    user: string;
+    password: string;
+    database: string;
+    sslmode: string;
+}
 
 export class PostgresDriver implements IDatabaseDriver {
-    private async spawnAsync(command: string, options: any, onLog: (data: string) => void) {
-        return new Promise<void>((resolve, reject) => {
-            const proc = spawn(command, { ...options, shell: true });
-            proc.stdout.on('data', (data) => onLog(data.toString()));
-            proc.stderr.on('data', (data) => onLog(data.toString()));
-            proc.on('close', (code) => code === 0 ? resolve() : reject(new Error(`Command failed with code ${code}`)));
-            proc.on('error', reject);
-        });
+    /** Build a validated connection object from either a URI or discrete fields. */
+    private resolveConnection(config: ConnectionConfig): PgConnection {
+        if (config.connectionString) {
+            const parsed = parseConnectionString(config.connectionString, ['postgres', 'postgresql']);
+            return {
+                host: parsed.host,
+                port: parsed.port,
+                user: parsed.user,
+                password: parsed.password,
+                database: parsed.database,
+                sslmode: parsed.sslmode ?? 'prefer',
+            };
+        }
+        if (!config.host || !config.user) {
+            throw new Error('PostgresDriver requires either connectionString or host/user/database');
+        }
+        return {
+            host: assertHost(config.host, 'host'),
+            port: assertPort(config.port ?? 5432, 'port'),
+            user: assertIdentifier(config.user, 'user'),
+            password: config.password ?? '',
+            database: assertIdentifier(config.database ?? 'postgres', 'database'),
+            sslmode: 'prefer',
+        };
+    }
+
+    private connectArgs(conn: PgConnection): string[] {
+        return ['-h', conn.host, '-p', String(conn.port), '-U', conn.user, '-d', conn.database];
+    }
+
+    private env(conn: PgConnection): NodeJS.ProcessEnv {
+        return {
+            ...process.env,
+            PGPASSWORD: conn.password,
+            PGCONNECT_TIMEOUT: '10',
+            PGSSLMODE: conn.sslmode,
+        };
+    }
+
+    /** psql argv prefix: no .psqlrc, quiet, fail on first SQL error. */
+    private psqlPrefix(conn: PgConnection): string[] {
+        return ['-X', '-q', '-v', 'ON_ERROR_STOP=1', ...this.connectArgs(conn)];
+    }
+
+    private async psql(conn: PgConnection, args: string[], options: { signal?: AbortSignal; onLog?: (s: string) => void } = {}) {
+        const bin = await getBinaryPath('psql');
+        return run(bin, [...this.psqlPrefix(conn), ...args], { env: this.env(conn), signal: options.signal, onLog: options.onLog });
+    }
+
+    private async serverMajorVersion(conn: PgConnection, signal?: AbortSignal): Promise<number> {
+        const result = await this.psql(conn, ['-t', '-A', '-c', 'SHOW server_version_num'], { signal });
+        if (result.code !== 0) {
+            throw new Error(`Could not read server version: ${(result.stderr || result.stdout).trim().slice(0, 300)}`);
+        }
+        const num = Number.parseInt(result.stdout.trim(), 10);
+        return Number.isFinite(num) ? Math.floor(num / 10000) : 0;
     }
 
     /**
-     * 🛰️ MULTI-STRATEGY HOST RESOLUTION
+     * Resolve a Supabase project to a reachable host. Every candidate host/port is validated
+     * before use; the project ref is validated as exactly 20 lowercase alphanumerics.
      */
-    private async resolveBestConfig(config: ConnectionConfig) {
-        if (config.connectionString) {
-            const psqlPath = await getBinaryPath('psql');
-            try {
-                // Test connectivity silently
-                await execAsync(`${psqlPath} "${config.connectionString}" -c "SELECT 1"`);
-                return { url: config.connectionString, strategy: 'Direct URI' };
-            } catch (err: any) {
-                // Remove password from error message
-                let safeError = err.message.replace(/(postgresql:\/\/[^:]+:)[^@]+(@)/g, '$1***$2');
-                safeError = safeError.replace(/(postgres:\/\/[^:]+:)[^@]+(@)/g, '$1***$2');
-                throw new Error(`Connectivity failed for connection string. ${safeError}`);
-            }
-        }
-        if (!config.projectRef) throw new Error("PostgresDriver requires either connectionString or projectRef");
+    private async resolveSupabase(config: ConnectionConfig): Promise<PgConnection> {
+        const ref = assertProjectRef(config.projectRef);
+        const region = config.region ? assertRegion(config.region) : '';
+        const candidates: Array<{ host: string; port: number; user: string; note: string }> = [];
 
-        const trimmedRef = config.projectRef.trim().toLowerCase();
-        let trimmedRegion = config.region?.trim().toLowerCase() || '';
-        trimmedRegion = trimmedRegion.replace(/[^a-z0-9-]/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '');
-
-        const strategies = [];
-        
-        // 1. API Discovery
         if (config.pat) {
             try {
-                const response = await fetch(`https://api.supabase.com/v1/projects/${trimmedRef}/config/database/pooler`, {
-                    headers: { 'Authorization': `Bearer ${config.pat}` }
+                const response = await fetch(`https://api.supabase.com/v1/projects/${ref}/config/database/pooler`, {
+                    headers: { Authorization: `Bearer ${config.pat}` },
+                    signal: AbortSignal.timeout(10_000),
                 });
                 if (response.ok) {
-                    const poolerConfigRaw = await response.json(); const poolerConfig = Array.isArray(poolerConfigRaw) ? poolerConfigRaw[0] : poolerConfigRaw;
-                    if (poolerConfig.db_host) {
-                        strategies.push({ host: poolerConfig.db_host, port: poolerConfig.db_port || 6543, user: `postgres.${trimmedRef}`, note: 'API Discovery' });
+                    const raw = await response.json();
+                    const cfg = Array.isArray(raw) ? raw[0] : raw;
+                    if (cfg?.db_host) {
+                        candidates.push({
+                            host: assertHost(cfg.db_host, 'pooler host'),
+                            port: assertPort(cfg.db_port ?? 6543, 'pooler port'),
+                            user: `postgres.${ref}`,
+                            note: 'API discovery',
+                        });
                     }
                 }
-            } catch (e) {}
-        }
-
-        // 2. Universal & Regional Poolers
-        strategies.push({ host: `${trimmedRef}.pooler.supabase.com`, port: 6543, user: `postgres.${trimmedRef}`, note: 'Universal Pooler' });
-        if (trimmedRegion) {
-            strategies.push({ host: `aws-1-${trimmedRegion}.pooler.supabase.com`, port: 6543, user: `postgres.${trimmedRef}`, note: 'Regional Pooler' });
-        }
-        
-        // 3. Direct Host
-        strategies.push({ host: `db.${trimmedRef}.supabase.co`, port: 5432, user: 'postgres', note: 'Direct Host' });
-
-        for (const strategy of strategies) {
-            const env = { ...process.env, PGPASSWORD: config.password, PGCONNECT_TIMEOUT: '3' };
-            const psqlPath = await getBinaryPath('psql');
-            try {
-                await execAsync(`${psqlPath} -h ${strategy.host} -p ${strategy.port} -U ${strategy.user} -d postgres -c "SELECT 1"`, { env });
-                return {
-                    url: `postgresql://${strategy.user}@${strategy.host}:${strategy.port}/postgres?sslmode=require`,
-                    strategy: strategy.note
-                };
-            } catch (err: any) {
-                if (err.message.includes('password authentication failed')) {
-                    throw new Error(`Auth failed for ${trimmedRef}. Password rejected at ${strategy.host}.`);
-                }
+            } catch {
+                // Fall through to the deterministic candidates below.
             }
         }
-        throw new Error(`Connectivity failed for ${trimmedRef}. Check region and project status.`);
+
+        candidates.push({ host: `${ref}.pooler.supabase.com`, port: 6543, user: `postgres.${ref}`, note: 'Universal pooler' });
+        if (region) {
+            candidates.push({ host: `aws-1-${region}.pooler.supabase.com`, port: 6543, user: `postgres.${ref}`, note: 'Regional pooler (aws-1)' });
+            candidates.push({ host: `aws-0-${region}.pooler.supabase.com`, port: 6543, user: `postgres.${ref}`, note: 'Regional pooler (aws-0)' });
+        }
+        candidates.push({ host: `db.${ref}.supabase.co`, port: 5432, user: 'postgres', note: 'Direct host' });
+
+        const failures: string[] = [];
+        for (const candidate of candidates) {
+            const conn: PgConnection = {
+                host: candidate.host,
+                port: candidate.port,
+                user: candidate.user,
+                password: config.password ?? '',
+                database: 'postgres',
+                sslmode: 'require',
+            };
+            const probe = await this.psql(conn, ['-t', '-A', '-c', 'SELECT 1']);
+            if (probe.code === 0) {
+                return conn;
+            }
+            const message = (probe.stderr || probe.stdout).trim().split('\n')[0] ?? '';
+            failures.push(`${candidate.note} (${candidate.host}:${candidate.port}): ${message}`);
+            if (/password authentication failed/i.test(message)) {
+                throw new Error(`Authentication failed for ${ref} at ${candidate.host}. Check the database password.`);
+            }
+        }
+        throw new Error(`Could not reach ${ref}. Tried ${candidates.length} endpoints:\n${failures.join('\n')}`);
     }
 
-    async testConnection(config: ConnectionConfig) {
+    async testConnection(config: ConnectionConfig): Promise<ConnectionStatus> {
         try {
-            const res = await this.resolveBestConfig(config);
-            return { success: true, message: `Connected via ${res.strategy}`, details: res };
-        } catch (e: any) {
-            return { success: false, message: e.message };
+            const conn = config.connectionString || config.host ? this.resolveConnection(config) : await this.resolveSupabase(config);
+            const result = await this.psql(conn, ['-t', '-A', '-c', 'SELECT current_user || \'@\' || current_database()']);
+            if (result.code !== 0) {
+                return { success: false, message: (result.stderr || result.stdout).trim().slice(0, 500) };
+            }
+            const version = await this.serverMajorVersion(conn);
+            return {
+                success: true,
+                message: `Connected to PostgreSQL ${version} as ${result.stdout.trim()}`,
+                details: { host: conn.host, port: conn.port, database: conn.database, serverMajorVersion: version },
+            };
+        } catch (error) {
+            return { success: false, message: error instanceof Error ? error.message : String(error) };
         }
     }
 
     async dump(config: ConnectionConfig, options: MigrationOptions): Promise<MigrationArtifacts> {
         const { onProgress, onLog, signal } = options;
-        const res = await this.resolveBestConfig(config);
-        const tmpDir = path.join(os.tmpdir(), `pg_dump_${Date.now()}`);
-        await fs.mkdir(tmpDir, { recursive: true });
+        const conn = config.connectionString || config.host ? this.resolveConnection(config) : await this.resolveSupabase(config);
 
-        const rolesFile = path.join(tmpDir, 'roles.sql');
-        const schemaFile = path.join(tmpDir, 'schema.sql');
-        const dataFile = path.join(tmpDir, 'data.sql');
+        const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'udm-'));
+        await fs.chmod(tempDir, 0o700);
 
-        const pgDumpPath = await getBinaryPath('pg_dump');
-        const pgDumpAllPath = await getBinaryPath('pg_dumpall');
-        const env = { ...process.env, PGPASSWORD: config.password };
+        const rolesFile = path.join(tempDir, 'roles.sql');
+        const schemaFile = path.join(tempDir, 'schema.sql');
+        const dataFile = path.join(tempDir, 'data.sql');
 
-        // 1. Roles
-        onProgress(35, `Dumping Roles...`);
-        await this.spawnAsync(`${pgDumpAllPath} --roles-only --no-role-passwords --dbname="${res.url}" --file="${rolesFile}"`, { env, signal }, onLog);
+        const pgDump = await getBinaryPath('pg_dump');
+        const pgDumpAll = await getBinaryPath('pg_dumpall');
+        const env = this.env(conn);
+        const excludeArgs = SUPABASE_INTERNAL_SCHEMAS.flatMap((schema) => ['--exclude-schema', schema]);
 
-        // Filter roles
-        let rolesData = await fs.readFile(rolesFile, 'utf8');
-        const protectedRoles = ['anon', 'authenticator', 'authenticated', 'service_role', 'postgres', 'supabase_admin'];
-        for (const role of protectedRoles) {
-            const roleRegex = new RegExp(`^(CREATE|ALTER|DROP)\\s+(ROLE|USER)\\s+"?${role}"?[^;]*;`, 'gim');
-            rolesData = rolesData.replace(roleRegex, `-- Skipped protected role definition: ${role}`);
+        onProgress(30, 'Reading source server version...');
+        const sourceMajorVersion = await this.serverMajorVersion(conn, signal);
+
+        onProgress(35, 'Dumping roles...');
+        const rolesResult = await run(pgDumpAll, ['--roles-only', '--no-role-passwords', ...this.connectArgs(conn), '-f', rolesFile], { env, signal, onLog });
+        if (rolesResult.code !== 0) {
+            throw new CommandError(`pg_dumpall --roles-only failed: ${rolesResult.stderr.slice(-800)}`, rolesResult, pgDumpAll);
         }
-        await fs.writeFile(rolesFile, rolesData);
+        await this.filterProtectedRoles(rolesFile);
 
-        // 2. Schema
-        onProgress(45, "Dumping Schema...");
-        const exclude = `--exclude-schema="supabase_migrations" --exclude-schema="pgbouncer" --exclude-schema="graphql*" --exclude-schema="realtime" --exclude-schema="vault"`;
-        await this.spawnAsync(`${pgDumpPath} --schema-only --no-owner --no-privileges --clean --if-exists ${exclude} --dbname="${res.url}" --file="${schemaFile}"`, { env, signal }, onLog);
+        onProgress(50, 'Dumping schema...');
+        const schemaResult = await run(
+            pgDump,
+            ['--schema-only', '--no-owner', '--no-privileges', '--clean', '--if-exists', ...excludeArgs, ...this.connectArgs(conn), '-f', schemaFile],
+            { env, signal, onLog },
+        );
+        if (schemaResult.code !== 0) {
+            throw new CommandError(`pg_dump --schema-only failed: ${schemaResult.stderr.slice(-800)}`, schemaResult, pgDump);
+        }
 
-        // 3. Data
-        onProgress(65, "Dumping Data...");
-        await this.spawnAsync(`${pgDumpPath} --data-only --no-owner --no-privileges ${exclude} --dbname="${res.url}" --file="${dataFile}"`, { env, signal }, onLog);
+        onProgress(65, 'Dumping data...');
+        const dataResult = await run(
+            pgDump,
+            ['--data-only', '--no-owner', '--no-privileges', ...excludeArgs, ...this.connectArgs(conn), '-f', dataFile],
+            { env, signal, onLog },
+        );
+        if (dataResult.code !== 0) {
+            throw new CommandError(`pg_dump --data-only failed: ${dataResult.stderr.slice(-800)}`, dataResult, pgDump);
+        }
 
-        return { rolesFile, schemaFile, dataFile, tempDir: tmpDir };
+        return { rolesFile, schemaFile, dataFile, tempDir, sourceMajorVersion };
+    }
+
+    /**
+     * Supabase's platform roles are recreated on the target by prepareTarget; replaying the
+     * source definitions would either fail (already exists) or move a superuser role.
+     */
+    private async filterProtectedRoles(file: string): Promise<void> {
+        const protectedRoles = ['anon', 'authenticator', 'authenticated', 'service_role', 'postgres', 'supabase_admin', 'supabase_auth_admin', 'supabase_storage_admin', 'dashboard_user'];
+        let sql = await fs.readFile(file, 'utf8');
+        for (const role of protectedRoles) {
+            const re = new RegExp(`^(CREATE|ALTER|DROP)\\s+(ROLE|USER)\\s+"?${role}"?[^;]*;`, 'gim');
+            sql = sql.replace(re, `-- skipped platform role: ${role}`);
+        }
+        await fs.writeFile(file, sql, { mode: 0o600 });
+    }
+
+    /**
+     * Prepare a plain PostgreSQL target for a Supabase dump: the platform roles every RLS policy
+     * references, and the extensions the auth/storage schemas expect.
+     */
+    async prepareTarget(config: ConnectionConfig, artifacts: MigrationArtifacts, options: MigrationOptions): Promise<void> {
+        const { onProgress, onLog, signal } = options;
+        const conn = this.resolveConnection(config);
+
+        onProgress(38, 'Preparing target: platform roles and extensions...');
+        const sql = `
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN CREATE ROLE anon NOLOGIN NOINHERIT; END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN CREATE ROLE authenticated NOLOGIN NOINHERIT; END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN CREATE ROLE service_role NOLOGIN NOINHERIT BYPASSRLS; END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticator') THEN CREATE ROLE authenticator NOLOGIN NOINHERIT; END IF;
+END
+$$;
+CREATE SCHEMA IF NOT EXISTS extensions;
+CREATE EXTENSION IF NOT EXISTS "uuid-ossp" WITH SCHEMA extensions;
+CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA extensions;
+`;
+        const result = await this.psql(conn, ['-v', 'ON_ERROR_STOP=1', '-c', sql], { signal, onLog });
+        if (result.code !== 0) {
+            throw new Error(`Failed to prepare target roles/extensions: ${(result.stderr || result.stdout).trim().slice(0, 800)}`);
+        }
+        // pgvector is optional; the target image usually has it, a stock PG does not.
+        const vector = await this.psql(conn, ['-c', 'CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA extensions'], { signal });
+        if (vector.code !== 0) {
+            onLog('[prepare] pgvector extension not available on target — continuing without it\n');
+        }
+
+        artifacts.targetMajorVersion = await this.serverMajorVersion(conn, signal);
+        onProgress(40, `Target prepared (PostgreSQL ${artifacts.targetMajorVersion})`);
     }
 
     async restore(config: ConnectionConfig, artifacts: MigrationArtifacts, options: MigrationOptions): Promise<void> {
-        const { onProgress, onLog, signal } = options;
-        const res = await this.resolveBestConfig(config);
-        const psqlPath = await getBinaryPath('psql');
-        const env = { ...process.env, PGPASSWORD: config.password };
+        const { onProgress, onLog, signal, mode } = options;
+        const conn = this.resolveConnection(config);
+        const env = this.env(conn);
 
-        if (artifacts.rolesFile) {
-            onProgress(40, "Restoring Roles...");
-            await this.spawnAsync(`${psqlPath} --file="${artifacts.rolesFile}" --dbname="${res.url}"`, { env, signal }, onLog);
+        if (!artifacts.targetMajorVersion) {
+            artifacts.targetMajorVersion = await this.serverMajorVersion(conn, signal);
+        }
+        const sourceMajor = artifacts.sourceMajorVersion ?? artifacts.targetMajorVersion;
+
+        for (const file of [artifacts.schemaFile, artifacts.dataFile]) {
+            if (file) await sanitizeDumpForTarget(file, sourceMajor, artifacts.targetMajorVersion, onLog);
+        }
+
+        // Roles are only replayed for same-engine copies; prepareTarget already created the
+        // Supabase platform roles, and replaying CREATE ROLE would abort on "already exists".
+        if (artifacts.rolesFile && mode !== 'supabase-to-postgres') {
+            onProgress(45, 'Restoring roles...');
+            const result = await this.psql(conn, ['-f', artifacts.rolesFile], { signal, onLog });
+            if (result.code !== 0) {
+                throw new Error(`Role restore failed: ${(result.stderr || result.stdout).trim().slice(0, 800)}`);
+            }
         }
 
         if (artifacts.schemaFile) {
-            onProgress(55, "Restoring Schema...");
-            await this.spawnAsync(`${psqlPath} --file="${artifacts.schemaFile}" --dbname="${res.url}"`, { env, signal }, onLog);
+            onProgress(55, 'Restoring schema (ON_ERROR_STOP=1)...');
+            const result = await this.psql(conn, ['--single-transaction', '-f', artifacts.schemaFile], { signal, onLog });
+            if (result.code !== 0) {
+                throw new Error(`Schema restore failed: ${(result.stderr || result.stdout).trim().slice(0, 1200)}`);
+            }
         }
 
         if (artifacts.dataFile) {
-            onProgress(75, "Restoring Data...");
+            onProgress(75, 'Restoring data (single transaction, ON_ERROR_STOP=1)...');
             const dataEnv = { ...env, PGOPTIONS: '-c session_replication_role=replica' };
-            await this.spawnAsync(`${psqlPath} --file="${artifacts.dataFile}" --dbname="${res.url}"`, { env: dataEnv, signal }, onLog);
+            const bin = await getBinaryPath('psql');
+            const result = await run(bin, [...this.psqlPrefix(conn), '--single-transaction', '-f', artifacts.dataFile], {
+                env: dataEnv,
+                signal,
+                onLog,
+            });
+            if (result.code !== 0) {
+                throw new Error(`Data restore failed: ${(result.stderr || result.stdout).trim().slice(0, 1200)}`);
+            }
         }
+    }
+
+    async query(config: ConnectionConfig, sql: string, options: { signal?: AbortSignal } = {}): Promise<string> {
+        const conn = config.connectionString || config.host ? this.resolveConnection(config) : await this.resolveSupabase(config);
+        const result = await this.psql(conn, ['-t', '-A', '-F', '\t', '-c', sql], { signal: options.signal });
+        if (result.code !== 0) {
+            throw new Error(`Query failed: ${(result.stderr || result.stdout).trim().slice(0, 500)}`);
+        }
+        return result.stdout;
     }
 
     async cleanup(artifacts: MigrationArtifacts): Promise<void> {
         await fs.rm(artifacts.tempDir, { recursive: true, force: true }).catch(() => {});
     }
 }
+
+/** Shared helper for the verification step: a SQL literal list of the schemas we migrated. */
+export function schemaListSql(schemas: string[]): string {
+    return schemas.map((s) => `'${s.replace(/'/g, "''")}'`).join(', ');
+}
+
+/**
+ * pg_dump 17 emits settings that PostgreSQL 15/16 reject (transaction_timeout) and psql
+ * meta-commands older clients may not know. Strip them when the target is older than the dump.
+ * Returns the number of removed statements so the UI can show it.
+ */
+export async function sanitizeDumpForTarget(
+    file: string,
+    sourceMajor: number,
+    targetMajor: number,
+    onLog: (s: string) => void,
+): Promise<number> {
+    if (!targetMajor || sourceMajor <= targetMajor) return 0;
+    const original = await fs.readFile(file, 'utf8');
+    const kept: string[] = [];
+    let removed = 0;
+    for (const line of original.split('\n')) {
+        const isUnsupported =
+            /^\s*SET\s+transaction_timeout\b/i.test(line) ||
+            /^\s*SELECT\s+pg_catalog\.set_config\(\s*'transaction_timeout'/i.test(line) ||
+            /^\s*\\restrict\b/i.test(line) ||
+            /^\s*\\unrestrict\b/i.test(line);
+        if (isUnsupported) {
+            removed += 1;
+            continue;
+        }
+        kept.push(line);
+    }
+    if (removed > 0) {
+        await fs.writeFile(file, kept.join('\n'), { mode: 0o600 });
+        onLog(`[sanitize] removed ${removed} statement(s) unsupported on PostgreSQL ${targetMajor} (dump came from ${sourceMajor})\n`);
+    }
+    return removed;
+}
+
+export { runOrThrow };
