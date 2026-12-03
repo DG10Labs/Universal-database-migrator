@@ -15,17 +15,18 @@ async function withTempFile(content: string, fn: (file: string) => Promise<void>
     }
 }
 
+const dump = [
+    '-- PostgreSQL database dump',
+    'SET statement_timeout = 0;',
+    'SET transaction_timeout = 0;',
+    "SELECT pg_catalog.set_config('transaction_timeout', '0', false);",
+    '\\restrict abcdef',
+    'CREATE TABLE public.t (id int);',
+    '\\unrestrict abcdef',
+    '',
+].join('\n');
+
 describe('sanitizeDumpForTarget (pg_dump 17 → PostgreSQL 15)', () => {
-    const dump = [
-        '-- PostgreSQL database dump',
-        'SET statement_timeout = 0;',
-        'SET transaction_timeout = 0;',
-        'SELECT pg_catalog.set_config(\'transaction_timeout\', \'0\', false);',
-        '\\restrict abcdef',
-        'CREATE TABLE public.t (id int);',
-        '\\unrestrict abcdef',
-        '',
-    ].join('\n');
 
     it('removes statements PostgreSQL 15 rejects', async () => {
         await withTempFile(dump, async (file) => {
