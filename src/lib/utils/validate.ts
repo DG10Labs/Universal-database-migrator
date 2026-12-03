@@ -61,7 +61,15 @@ export function assertHost(value: unknown, label = 'host'): string {
 }
 
 export function assertPort(value: unknown, label = 'port'): number {
-    const n = typeof value === 'number' ? value : Number.parseInt(String(value ?? ''), 10);
+    let n: number;
+    if (typeof value === 'number') {
+        n = value;
+    } else if (typeof value === 'string' && /^\d{1,5}$/.test(value.trim())) {
+        // Reject "5432; id": parseInt would happily return 5432 and hide the trailing payload.
+        n = Number.parseInt(value.trim(), 10);
+    } else {
+        throw new ValidationError(`${label} must be an integer between 1 and 65535`);
+    }
     if (!Number.isInteger(n) || n < 1 || n > 65535) {
         throw new ValidationError(`${label} must be an integer between 1 and 65535`);
     }
