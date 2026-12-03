@@ -320,11 +320,16 @@ CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA extensions;
             onProgress(75, 'Restoring data (single transaction, ON_ERROR_STOP=1)...');
             const dataEnv = { ...env, PGOPTIONS: '-c session_replication_role=replica' };
             const bin = await getBinaryPath('psql');
-            const result = await run(bin, [...this.psqlPrefix(conn), '--single-transaction', '-f', artifacts.dataFile], {
-                env: dataEnv,
-                signal,
-                onLog,
-            });
+            const args = [...this.psqlPrefix(conn), '--single-transaction', '-f', artifacts.dataFile];
+            let result = await run(bin, args, { env: dataEnv, signal, onLog });
+
+            // session_replication_role is superuser-only. A self-hosted target is often owned by a
+            // non-superuser; retry without it (COPY then honours FK order, which pg_dump emits).
+            if (result.code !== 0 && /permission denied to set parameter "session_replication_role"/i.test(result.stderr)) {
+                onLog('[restore] target role cannot set session_replication_role (not superuser) — retrying without trigger bypass\n');
+                result = await run(bin, args, { env, signal, onLog });
+            }
+
             if (result.code !== 0) {
                 throw new Error(`Data restore failed: ${(result.stderr || result.stdout).trim().slice(0, 1200)}`);
             }
