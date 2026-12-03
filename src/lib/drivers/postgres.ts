@@ -193,11 +193,19 @@ export class PostgresDriver implements IDatabaseDriver {
         const sourceMajorVersion = await this.serverMajorVersion(conn, signal);
 
         onProgress(35, 'Dumping roles...');
-        const rolesResult = await run(pgDumpAll, ['--roles-only', '--no-role-passwords', ...this.connectArgs(conn), '-f', rolesFile], { env, signal, onLog });
-        if (rolesResult.code !== 0) {
-            throw new CommandError(`pg_dumpall --roles-only failed: ${rolesResult.stderr.slice(-800)}`, rolesResult, pgDumpAll);
+        // In supabase-to-postgres mode the platform roles are created by prepareTarget; the
+        // source dump is also frequently run by a non-superuser, for whom pg_dumpall --roles-only
+        // fails outright. Skip it rather than aborting a migration that does not need it.
+        if (options.mode !== 'supabase-to-postgres') {
+            const rolesResult = await run(pgDumpAll, ['--roles-only', '--no-role-passwords', ...this.connectArgs(conn), '-f', rolesFile], { env, signal, onLog });
+            if (rolesResult.code !== 0) {
+                throw new CommandError(`pg_dumpall --roles-only failed: ${rolesResult.stderr.slice(-800)}`, rolesResult, pgDumpAll);
+            }
+            await this.filterProtectedRoles(rolesFile);
+        } else {
+            await fs.rm(rolesFile, { force: true }).catch(() => {});
+            onLog('[dump] roles skipped: supabase-to-postgres creates platform roles on the target\n');
         }
-        await this.filterProtectedRoles(rolesFile);
 
         onProgress(50, 'Dumping schema...');
         const schemaResult = await run(
