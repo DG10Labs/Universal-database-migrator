@@ -191,6 +191,8 @@ export class PostgresDriver implements IDatabaseDriver {
 
         onProgress(30, 'Reading source server version...');
         const sourceMajorVersion = await this.serverMajorVersion(conn, signal);
+        const dumpVersion = await run(pgDump, ['--version']);
+        const dumpMajorVersion = parseToolMajor(dumpVersion.stdout || dumpVersion.stderr);
 
         onProgress(35, 'Dumping roles...');
         // In supabase-to-postgres mode the platform roles are created by prepareTarget; the
@@ -227,7 +229,7 @@ export class PostgresDriver implements IDatabaseDriver {
             throw new CommandError(`pg_dump --data-only failed: ${dataResult.stderr.slice(-800)}`, dataResult, pgDump);
         }
 
-        return { rolesFile, schemaFile, dataFile, tempDir, sourceMajorVersion };
+        return { rolesFile, schemaFile, dataFile, tempDir, sourceMajorVersion, dumpMajorVersion };
     }
 
     /**
@@ -288,10 +290,12 @@ CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA extensions;
         if (!artifacts.targetMajorVersion) {
             artifacts.targetMajorVersion = await this.serverMajorVersion(conn, signal);
         }
-        const sourceMajor = artifacts.sourceMajorVersion ?? artifacts.targetMajorVersion;
+        // The incompatible SET comes from the pg_dump CLIENT, not the source server: a 17 client
+        // emits `SET transaction_timeout` even when dumping a 15 server.
+        const producerMajor = artifacts.dumpMajorVersion ?? artifacts.sourceMajorVersion ?? artifacts.targetMajorVersion;
 
         for (const file of [artifacts.schemaFile, artifacts.dataFile]) {
-            if (file) await sanitizeDumpForTarget(file, sourceMajor, artifacts.targetMajorVersion, onLog);
+            if (file) await sanitizeDumpForTarget(file, producerMajor, artifacts.targetMajorVersion, onLog);
         }
 
         // Roles are only replayed for same-engine copies; prepareTarget already created the
@@ -381,3 +385,9 @@ export async function sanitizeDumpForTarget(
 }
 
 export { runOrThrow };
+
+/** "pg_dump (PostgreSQL) 17.6 (Debian 17.6-1)" → 17. Returns 0 when unparseable. */
+export function parseToolMajor(versionOutput: string): number {
+    const match = /(\d+)\.\d+/.exec(versionOutput || '');
+    return match ? Number.parseInt(match[1], 10) : 0;
+}

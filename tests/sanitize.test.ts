@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
-import { sanitizeDumpForTarget } from '@/lib/drivers/postgres';
+import { sanitizeDumpForTarget, parseToolMajor } from '@/lib/drivers/postgres';
 
 async function withTempFile(content: string, fn: (file: string) => Promise<void>): Promise<void> {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'udm-test-'));
@@ -46,6 +46,27 @@ describe('sanitizeDumpForTarget (pg_dump 17 → PostgreSQL 15)', () => {
             const removed = await sanitizeDumpForTarget(file, 17, 17, () => {});
             expect(removed).toBe(0);
             expect(await fs.readFile(file, 'utf8')).toBe(dump);
+        });
+    });
+});
+
+describe('parseToolMajor', () => {
+    it('reads the pg_dump client major version', () => {
+        expect(parseToolMajor('pg_dump (PostgreSQL) 17.6 (Debian 17.6-1.pgdg120+1)')).toBe(17);
+        expect(parseToolMajor('pg_dump (PostgreSQL) 15.19')).toBe(15);
+        expect(parseToolMajor('')).toBe(0);
+    });
+
+    it('drives the sanitiser from the client version, not the server version', async () => {
+        // A pg_dump 17 client dumping a PostgreSQL 15 server still emits transaction_timeout,
+        // so the decision must use 17 (client) against the 15 target.
+        await withTempFile(dump, async (file) => {
+            const clientMajor = parseToolMajor('pg_dump (PostgreSQL) 17.6');
+            const serverMajor = 15;
+            const targetMajor = 15;
+            expect(serverMajor <= targetMajor).toBe(true); // the old (wrong) condition
+            const removed = await sanitizeDumpForTarget(file, clientMajor, targetMajor, () => {});
+            expect(removed).toBe(4);
         });
     });
 });

@@ -29,6 +29,8 @@ export interface MigrationArtifacts {
     tempDir: string;
     /** Major version of the source server (17 for a pg_dump 17 client). */
     sourceMajorVersion?: number;
+    /** Major version of the pg_dump client that produced the files. */
+    dumpMajorVersion?: number;
     /** Major version of the target server, filled in by prepareTarget/restore. */
     targetMajorVersion?: number;
 }

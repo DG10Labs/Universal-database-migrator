@@ -140,7 +140,12 @@ export async function POST(req: Request) {
                         emit(20, 'Skipping settings sync (already completed in a prior run)');
                     }
                 } else {
-                    emit(10, `Cross-engine migration ${sourceDriverType} → ${targetDriverType}: skipping Supabase settings sync.`);
+                    emit(
+                        10,
+                        sourceType === 'supabase'
+                            ? `Supabase source with a ${targetDriverType} target: skipping Supabase project settings sync.`
+                            : `Source is ${sourceDriverType}, not Supabase: skipping Supabase settings sync.`,
+                    );
                     await markCompleted('settings');
                 }
 
