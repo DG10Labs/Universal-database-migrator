@@ -19,6 +19,15 @@ import {
   SelectValue,
 } from "@/components/ui/select"
 
+type MigrationHistoryItem = {
+  id: number;
+  timestamp: string;
+  source: string;
+  target: string;
+  status: 'success' | 'failed';
+  message: string;
+};
+
 const SUPABASE_REGIONS = [
   { value: "us-east-1", label: "US East (N. Virginia) [us-east-1]" },
   { value: "us-east-2", label: "US East (Ohio) [us-east-2]" },
@@ -69,7 +78,7 @@ export default function MigrationWizard() {
   const [progress, setProgress] = useState(0);
   const [currentStep, setCurrentStep] = useState('');
   const [activeTab, setActiveTab] = useState('setup');
-  const [history, setHistory] = useState<any[]>([]);
+  const [history, setHistory] = useState<MigrationHistoryItem[]>([]);
   const [testingSource, setTestingSource] = useState(false);
   const [testingTarget, setTestingTarget] = useState(false);
   const [deps, setDeps] = useState<{ ready: boolean, dependencies: { psql: boolean, pg_dump: boolean, mysql?: boolean, mysqldump?: boolean, sqlite?: boolean } } | null>(null);
@@ -269,8 +278,8 @@ export default function MigrationWizard() {
       }
 
       setCurrentStep('Credentials verified. Initializing migration...');
-    } catch (error: any) {
-      toast.error(error.message);
+    } catch (error: unknown) {
+      toast.error(error instanceof Error ? error.message : String(error));
       setIsMigrating(false);
       setCurrentStep('Verification Failed');
       setActiveTab('setup');
@@ -349,18 +358,19 @@ export default function MigrationWizard() {
               if (data.error) {
                 throw new Error(data.error);
               }
-            } catch (parseError: any) {
+            } catch (parseError: unknown) {
               if (line.includes('"error"')) {
-                throw new Error(parseError.message);
+                throw new Error(parseError instanceof Error ? parseError.message : String(parseError));
               }
               console.error("Failed to parse SSE data:", parseError, "Line:", line);
             }
           }
         }
       }
-    } catch (error: any) {
-      saveToHistory('failed', error.message);
-      toast.error(`Migration Failed: ${error.message}`);
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      saveToHistory('failed', message);
+      toast.error(`Migration Failed: ${message}`);
       setIsMigrating(false);
       setCurrentStep('Migration Failed');
     }
@@ -420,7 +430,7 @@ export default function MigrationWizard() {
           });
         }
       }
-    } catch (error: any) {
+    } catch {
       toast.error('Failed to test connection.');
     } finally {
       setTesting(false);
@@ -639,7 +649,7 @@ export default function MigrationWizard() {
                     {/* Dependency Warning */}
                     {deps && (
                       (() => {
-                        let missing: string[] = [];
+                        const missing: string[] = [];
                         
                         // Check source dependencies
                         if (sourceType === 'supabase' && (!deps.dependencies.psql || !deps.dependencies.pg_dump)) {

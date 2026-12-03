@@ -1,4 +1,5 @@
 import { IDatabaseDriver } from './interface';
+import { ConnectionConfig } from './interface';
 import { PostgresDriver } from './postgres';
 import { MySQLDriver } from './mysql';
 import { SQLiteDriver } from './sqlite';
@@ -19,7 +20,7 @@ export class DriverFactory {
         }
     }
 
-    static detectType(config: any): DriverType {
+    static detectType(config: ConnectionConfig): DriverType {
         if (config.connectionString) {
             const lower = config.connectionString.toLowerCase();
             if (lower.startsWith('postgres')) return 'postgres';

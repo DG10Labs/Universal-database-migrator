@@ -5,9 +5,15 @@ import nextTs from "eslint-config-next/typescript";
 const eslintConfig = defineConfig([
   ...nextVitals,
   ...nextTs,
-  // Override default ignores of eslint-config-next.
+  {
+    rules: {
+      // The landing and guide pages are long-form prose; escaping every apostrophe/quote as an
+      // HTML entity hurts readability without changing behaviour. Keep the rest of the ruleset.
+      'react/no-unescaped-entities': 'off',
+    },
+  },
+  // Override default ignores of eslint-config-next:
   globalIgnores([
-    // Default ignores of eslint-config-next:
     ".next/**",
     "out/**",
     "build/**",
