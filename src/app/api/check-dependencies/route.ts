@@ -1,42 +1,28 @@
 import { NextResponse } from 'next/server';
-import { getBinaryPath } from '@/lib/utils/binaries';
+import { binaryVersion, BinaryName } from '@/lib/utils/binaries';
+
+const BINARIES: BinaryName[] = ['psql', 'pg_dump', 'pg_dumpall', 'mysql', 'mysqldump', 'sqlite3', 'supabase'];
 
 export async function GET() {
     try {
-        const psqlPath = await getBinaryPath('psql');
-        const pgDumpPath = await getBinaryPath('pg_dump');
-        const mysqlPath = await getBinaryPath('mysql');
-        const mysqlDumpPath = await getBinaryPath('mysqldump');
-        const sqlitePath = await getBinaryPath('sqlite3');
-        const supabasePath = await getBinaryPath('supabase');
+        const entries = await Promise.all(
+            BINARIES.map(async (name) => {
+                const version = await binaryVersion(name);
+                return [name, version] as const;
+            }),
+        );
 
-        const results = {
-            psql: await checkStatus(psqlPath),
-            pg_dump: await checkStatus(pgDumpPath),
-            mysql: await checkStatus(mysqlPath),
-            mysqldump: await checkStatus(mysqlDumpPath),
-            sqlite: await checkStatus(sqlitePath),
-            supabase: await checkStatus(supabasePath)
-        };
+        // `dependencies` keeps the boolean shape the UI already consumes; `versions` is additive.
+        const dependencies: Record<string, boolean> = {};
+        const versions: Record<string, string | null> = {};
+        for (const [name, version] of entries) {
+            dependencies[name] = version !== null;
+            versions[name] = version;
+        }
 
-        return NextResponse.json({
-            ready: true, // Frontend will determine readiness based on selected driver
-            dependencies: results
-        });
+        return NextResponse.json({ ready: true, dependencies, versions });
     } catch (error) {
-        console.error(`[Deps Check] Error:`, error);
+        console.error('[deps-check] error:', error);
         return NextResponse.json({ ready: false, error: 'Failed to verify system dependencies' }, { status: 500 });
-    }
-}
-
-async function checkStatus(command: string) {
-    const { exec } = require('child_process');
-    const { promisify } = require('util');
-    const execAsync = promisify(exec);
-    try {
-        await execAsync(`${command} --version`);
-        return true;
-    } catch (e) {
-        return false;
     }
 }

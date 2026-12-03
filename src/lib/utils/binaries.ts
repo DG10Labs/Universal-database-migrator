@@ -1,9 +1,6 @@
-import { exec } from 'child_process';
-import { promisify } from 'util';
+import { run } from '@/lib/utils/shell';
 import path from 'path';
 import fs from 'fs';
-
-const execAsyncRaw = promisify(exec);
 
 const COMMON_WINDOWS_PATHS = [
     'C:\\Program Files\\PostgreSQL\\18\\bin',
@@ -12,40 +9,59 @@ const COMMON_WINDOWS_PATHS = [
     'C:\\Program Files\\PostgreSQL\\15\\bin',
 ];
 
+export type BinaryName = 'psql' | 'pg_dump' | 'pg_dumpall' | 'supabase' | 'mysql' | 'mysqldump' | 'sqlite3';
+
+const versionArgs: Record<BinaryName, string[]> = {
+    psql: ['--version'],
+    pg_dump: ['--version'],
+    pg_dumpall: ['--version'],
+    supabase: ['--version'],
+    mysql: ['--version'],
+    mysqldump: ['--version'],
+    sqlite3: ['--version'],
+};
+
 /**
- * Finds a system binary, checking PATH first and then common installation directories.
+ * Resolve a binary by running it with --version (no shell). Returns the bare name when it is on
+ * PATH, an absolute path on Windows when found in a known install directory, or throws when it
+ * is missing — callers surface that as a real dependency error instead of a cryptic ENOENT.
  */
-export async function getBinaryPath(name: 'psql' | 'pg_dump' | 'pg_dumpall' | 'supabase' | 'mysql' | 'mysqldump' | 'sqlite3'): Promise<string> {
-    // 1. Try standard PATH
-    try {
-        await execAsyncRaw(`${name} ${name === 'sqlite3' ? '--version' : '--version'}`);
-        return name;
-    } catch (e) {
-        // Not in PATH
-    }
+export async function getBinaryPath(name: BinaryName): Promise<string> {
+    const direct = await run(name, versionArgs[name], { timeoutMs: 10_000 });
+    if (direct.code === 0) return name;
 
-    // 2. Try common Windows paths
     if (process.platform === 'win32') {
-        const paths = [...COMMON_WINDOWS_PATHS];
+        const candidates = [...COMMON_WINDOWS_PATHS];
         if (name === 'mysql' || name === 'mysqldump') {
-            paths.push('C:\\Program Files\\MySQL\\MySQL Server 8.4\\bin');
-            paths.push('C:\\Program Files\\MySQL\\MySQL Server 8.0\\bin');
-            paths.push('C:\\xampp\\mysql\\bin');
+            candidates.push('C:\\Program Files\\MySQL\\MySQL Server 8.4\\bin');
+            candidates.push('C:\\Program Files\\MySQL\\MySQL Server 8.0\\bin');
+            candidates.push('C:\\xampp\\mysql\\bin');
         }
-        
-        for (const basePath of paths) {
-            const fullPath = path.join(basePath, `${name}.exe`);
-            if (fs.existsSync(fullPath)) {
-                return `"${fullPath}"`;
-            }
+        for (const base of candidates) {
+            const full = path.join(base, `${name}.exe`);
+            if (fs.existsSync(full)) return full;
         }
     }
 
-    // 3. Fallback to just the name (will fail if not in path, but consistent)
-    if (name === 'supabase') {
-        return 'npx --yes supabase@latest';
-    }
-    return name;
+    throw new Error(`Required binary "${name}" was not found on PATH.`);
 }
 
-export const execAsync = execAsyncRaw;
+/** True when the binary exists and answers --version. */
+export async function binaryAvailable(name: BinaryName): Promise<boolean> {
+    try {
+        await getBinaryPath(name);
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+export async function binaryVersion(name: BinaryName): Promise<string | null> {
+    try {
+        const bin = await getBinaryPath(name);
+        const result = await run(bin, versionArgs[name], { timeoutMs: 10_000 });
+        return result.code === 0 ? (result.stdout || result.stderr).trim() : null;
+    } catch {
+        return null;
+    }
+}

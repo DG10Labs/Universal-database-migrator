@@ -27,11 +27,15 @@ export async function fetchProjectConfig(pat: string, projectRef: string) {
     return { postgrestConfig, authConfig };
 }
 
-export async function patchProjectConfig(pat: string, projectRef: string, config: any) {
+export async function patchProjectConfig(
+    pat: string,
+    projectRef: string,
+    config: { postgrestConfig?: Record<string, unknown>; authConfig?: Record<string, unknown> },
+) {
     const { postgrestConfig, authConfig } = config;
 
     // Clean up PostgREST config (remove nulls to prevent 400 errors from Supabase API)
-    const cleanPostgrestConfig: Record<string, any> = {};
+    const cleanPostgrestConfig: Record<string, unknown> = {};
     for (const [key, value] of Object.entries(postgrestConfig || {})) {
         if (value !== null && value !== undefined) {
             cleanPostgrestConfig[key] = value;
@@ -57,7 +61,7 @@ export async function patchProjectConfig(pat: string, projectRef: string, config
     // Prepare Auth Config, stripping out generic read-only fields
     const readOnlyFields = ['id', 'project_id', 'created_at', 'updated_at', 'last_sign_in_at', 'api_id', 'base_url', 'db_host', 'db_name'];
 
-    const cleanAuthConfig: Record<string, any> = {};
+    const cleanAuthConfig: Record<string, unknown> = {};
     for (const [key, value] of Object.entries(authConfig || {})) {
         if (value !== null && value !== undefined && !readOnlyFields.includes(key)) {
             // Drop SMTP & Rate Limit fields as they require the SMTP_PASS which isn't exported

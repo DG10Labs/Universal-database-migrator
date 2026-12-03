@@ -1,9 +1,16 @@
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
 import path from 'path';
 
+type StorageFile = {
+    name: string;
+    id?: string | null;
+    metadata?: { mimetype?: string } | null;
+    fullPath: string;
+};
+
 // Recursive function to fetch all files traversing folders
-async function listAllFiles(client: SupabaseClient, bucketName: string, path: string = ''): Promise<any[]> {
-    const allFiles: any[] = [];
+async function listAllFiles(client: SupabaseClient, bucketName: string, path: string = ''): Promise<StorageFile[]> {
+    const allFiles: StorageFile[] = [];
     let offset = 0;
     let hasMore = true;
 
@@ -149,8 +156,8 @@ export async function syncStorage(
 
         onProgress(95, "Storage Sync Completed.");
 
-    } catch (error: any) {
+    } catch (error: unknown) {
         console.error("Storage Sync Error:", error);
-        throw new Error(`Storage sync failed: ${error.message}`);
+        throw new Error(`Storage sync failed: ${error instanceof Error ? error.message : String(error)}`);
     }
 }
