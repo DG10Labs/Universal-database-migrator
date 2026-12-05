@@ -89,6 +89,24 @@ export function filterSupabaseOnlyObjects(
     };
 }
 
+const PREPARED_EXTENSIONS = ['uuid-ossp', 'pgcrypto', 'vector'] as const;
+
+/**
+ * Extensions prepareTarget is allowed to create on the target before the restore.
+ *
+ * Only extensions the source actually has may be created: an extension the source lacks would
+ * sit in the `extensions` schema with no matching `DROP EXTENSION` in the dump, so pg_dump's
+ * `DROP SCHEMA IF EXISTS extensions` fails ("other objects depend on it") and aborts the
+ * single-transaction schema restore. Callers that cannot report the source inventory get the
+ * historical Supabase pair — never pgvector, which the source may not have.
+ */
+export function extensionsToPrepare(sourceExtensions?: Iterable<string>): string[] {
+    const requested = new Set(
+        Array.from(sourceExtensions ?? ['uuid-ossp', 'pgcrypto'], (name) => name.toLowerCase()),
+    );
+    return PREPARED_EXTENSIONS.filter((name) => requested.has(name));
+}
+
 export class PostgresDriver implements IDatabaseDriver {
     /** Build a validated connection object from either a URI or discrete fields. */
     private resolveConnection(config: ConnectionConfig): PgConnection {
@@ -246,6 +264,7 @@ export class PostgresDriver implements IDatabaseDriver {
 
         onProgress(30, 'Reading source server version...');
         const sourceMajorVersion = await this.serverMajorVersion(conn, signal);
+        const sourceExtensions = await this.listSourceExtensions(conn, signal);
         const dumpVersion = await run(pgDump, ['--version']);
         const dumpMajorVersion = parseToolMajor(dumpVersion.stdout || dumpVersion.stderr);
 
@@ -284,7 +303,22 @@ export class PostgresDriver implements IDatabaseDriver {
             throw new CommandError(`pg_dump --data-only failed: ${dataResult.stderr.slice(-800)}`, dataResult, pgDump);
         }
 
-        return { rolesFile, schemaFile, dataFile, tempDir, sourceMajorVersion, dumpMajorVersion };
+        return { rolesFile, schemaFile, dataFile, tempDir, sourceMajorVersion, dumpMajorVersion, sourceExtensions };
+    }
+
+    /**
+     * Extensions installed on the source. prepareTarget must prepare exactly these: creating an
+     * extension the source does not have leaves an object inside the `extensions` schema that no
+     * `DROP EXTENSION` in the dump removes, so pg_dump's `DROP SCHEMA IF EXISTS extensions` fails
+     * with "other objects depend on it" and aborts the schema restore.
+     */
+    private async listSourceExtensions(conn: PgConnection, signal?: AbortSignal): Promise<string[]> {
+        const result = await this.psql(conn, ['-t', '-A', '-c', 'SELECT extname FROM pg_extension ORDER BY 1'], { signal });
+        if (result.code !== 0) return [];
+        return result.stdout
+            .split('\n')
+            .map((name) => name.trim().toLowerCase())
+            .filter(Boolean);
     }
 
     /**
@@ -310,27 +344,38 @@ export class PostgresDriver implements IDatabaseDriver {
         const conn = this.resolveConnection(config);
 
         onProgress(38, 'Preparing target: platform roles and extensions...');
-        const sql = `
-DO $$
+        const prepared = extensionsToPrepare(artifacts.sourceExtensions);
+        const required = prepared.filter((name) => name !== 'vector');
+        const optional = prepared.filter((name) => name === 'vector');
+        const statements = [
+            `DO $$
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN CREATE ROLE anon NOLOGIN NOINHERIT; END IF;
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN CREATE ROLE authenticated NOLOGIN NOINHERIT; END IF;
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN CREATE ROLE service_role NOLOGIN NOINHERIT BYPASSRLS; END IF;
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticator') THEN CREATE ROLE authenticator NOLOGIN NOINHERIT; END IF;
 END
-$$;
-CREATE SCHEMA IF NOT EXISTS extensions;
-CREATE EXTENSION IF NOT EXISTS "uuid-ossp" WITH SCHEMA extensions;
-CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA extensions;
-`;
-        const result = await this.psql(conn, ['-v', 'ON_ERROR_STOP=1', '-c', sql], { signal, onLog });
+$$;`,
+        ];
+        if (required.length > 0) {
+            statements.push('CREATE SCHEMA IF NOT EXISTS extensions;');
+            for (const name of required) {
+                statements.push(`CREATE EXTENSION IF NOT EXISTS "${name}" WITH SCHEMA extensions;`);
+            }
+        }
+        const result = await this.psql(conn, ['-v', 'ON_ERROR_STOP=1', '-c', statements.join('\n')], { signal, onLog });
         if (result.code !== 0) {
             throw new Error(`Failed to prepare target roles/extensions: ${(result.stderr || result.stdout).trim().slice(0, 800)}`);
         }
-        // pgvector is optional; the target image usually has it, a stock PG does not.
-        const vector = await this.psql(conn, ['-c', 'CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA extensions'], { signal });
-        if (vector.code !== 0) {
-            onLog('[prepare] pgvector extension not available on target — continuing without it\n');
+        onLog(`[prepare] extensions prepared: ${prepared.length > 0 ? prepared.join(', ') : 'none (source has none to prepare)'}\n`);
+
+        // pgvector is optional and only prepared when the source has it; the target image may
+        // have the extension, a stock PostgreSQL does not.
+        for (const name of optional) {
+            const created = await this.psql(conn, ['-c', `CREATE SCHEMA IF NOT EXISTS extensions; CREATE EXTENSION IF NOT EXISTS "${name}" WITH SCHEMA extensions`], { signal });
+            if (created.code !== 0) {
+                onLog(`[prepare] ${name} extension not available on target — continuing without it\n`);
+            }
         }
 
         artifacts.targetMajorVersion = await this.serverMajorVersion(conn, signal);

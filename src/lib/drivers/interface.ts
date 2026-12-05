@@ -33,6 +33,8 @@ export interface MigrationArtifacts {
     dumpMajorVersion?: number;
     /** Major version of the target server, filled in by prepareTarget/restore. */
     targetMajorVersion?: number;
+    /** Extensions installed on the source, so prepareTarget prepares exactly those. */
+    sourceExtensions?: string[];
 }
 
 export interface ConnectionStatus {

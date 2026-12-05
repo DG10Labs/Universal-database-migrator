@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { filterSupabaseOnlyObjects } from '@/lib/drivers/postgres';
+import { extensionsToPrepare, filterSupabaseOnlyObjects } from '@/lib/drivers/postgres';
 
 const schema = [
     '-- PostgreSQL database dump',
@@ -66,5 +66,32 @@ describe('filterSupabaseOnlyObjects (Supabase dump → plain PostgreSQL)', () =>
 
         expect(sql.trim()).toBe('');
         expect(skippedExtensions).toEqual(['pg_net']);
+    });
+});
+
+describe('extensionsToPrepare (prepareTarget must not add extensions the source lacks)', () => {
+    it('prepares exactly the source extensions it knows how to prepare', () => {
+        expect(extensionsToPrepare(['uuid-ossp', 'pgcrypto', 'pg_stat_statements', 'plpgsql'])).toEqual([
+            'uuid-ossp',
+            'pgcrypto',
+        ]);
+    });
+
+    it('never creates pgvector for a source that does not have it', () => {
+        // The regression: an extra extension in `extensions` has no DROP in the dump, so
+        // pg_dump's `DROP SCHEMA IF EXISTS extensions` fails and the restore aborts.
+        expect(extensionsToPrepare(['uuid-ossp', 'pgcrypto'])).not.toContain('vector');
+    });
+
+    it('prepares pgvector when the source really has it', () => {
+        expect(extensionsToPrepare(['uuid-ossp', 'pgcrypto', 'vector'])).toEqual(['uuid-ossp', 'pgcrypto', 'vector']);
+    });
+
+    it('falls back to the historical Supabase pair when the source inventory is unknown', () => {
+        expect(extensionsToPrepare(undefined)).toEqual(['uuid-ossp', 'pgcrypto']);
+    });
+
+    it('prepares nothing when the source has no preparable extension', () => {
+        expect(extensionsToPrepare(['pg_net', 'pg_graphql'])).toEqual([]);
     });
 });
