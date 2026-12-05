@@ -34,6 +34,61 @@ interface PgConnection {
     sslmode: string;
 }
 
+/** Result of removing objects that a plain-PostgreSQL target can never create. */
+export interface SupabaseTargetFilterResult {
+    sql: string;
+    skippedExtensions: string[];
+    skippedTriggers: string[];
+}
+
+const EXTENSION_STATEMENT = /^\s*(?:CREATE|DROP)\s+EXTENSION\s+(?:IF\s+(?:NOT\s+)?EXISTS\s+)?"?([A-Za-z0-9_.-]+)"?/i;
+const EXTENSION_COMMENT = /^\s*COMMENT\s+ON\s+EXTENSION\s+"?([A-Za-z0-9_.-]+)"?/i;
+const TRIGGER_ON_EXCLUDED_SCHEMA = /^\s*CREATE\s+TRIGGER\s+\S+.*?\bEXECUTE\s+(?:FUNCTION|PROCEDURE)\s+"?([A-Za-z0-9_]+)"?\./i;
+
+/**
+ * Supabase installs extensions that exist only on its platform (pg_net, pg_graphql,
+ * supabase_vault, pg_cron, …). A plain PostgreSQL target cannot create them, and because the
+ * schema restore runs in a single transaction with ON_ERROR_STOP=1, one `CREATE EXTENSION`
+ * failure aborts the whole migration. The same applies to dashboard-created triggers that call
+ * functions in platform-only schemas (e.g. supabase_functions.http_request): the dump excludes
+ * those schemas, so their functions can never exist on the target.
+ *
+ * Strip exactly those statements and report what was dropped — a migration must never silently
+ * pretend the target has an object it does not.
+ */
+export function filterSupabaseOnlyObjects(
+    sql: string,
+    availableExtensions: Iterable<string>,
+): SupabaseTargetFilterResult {
+    const available = new Set(Array.from(availableExtensions, (name) => name.toLowerCase()));
+    const skippedExtensions = new Set<string>();
+    const skippedTriggers: string[] = [];
+    const kept: string[] = [];
+
+    for (const line of sql.split('\n')) {
+        const extension = EXTENSION_STATEMENT.exec(line) ?? EXTENSION_COMMENT.exec(line);
+        if (extension) {
+            const name = extension[1].toLowerCase();
+            if (!available.has(name)) {
+                skippedExtensions.add(name);
+                continue;
+            }
+        }
+        const trigger = TRIGGER_ON_EXCLUDED_SCHEMA.exec(line);
+        if (trigger && SUPABASE_INTERNAL_SCHEMAS.includes(trigger[1].toLowerCase())) {
+            skippedTriggers.push(line.trim());
+            continue;
+        }
+        kept.push(line);
+    }
+
+    return {
+        sql: kept.join('\n'),
+        skippedExtensions: Array.from(skippedExtensions).sort(),
+        skippedTriggers,
+    };
+}
+
 export class PostgresDriver implements IDatabaseDriver {
     /** Build a validated connection object from either a URI or discrete fields. */
     private resolveConnection(config: ConnectionConfig): PgConnection {
@@ -280,6 +335,42 @@ CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA extensions;
 
         artifacts.targetMajorVersion = await this.serverMajorVersion(conn, signal);
         onProgress(40, `Target prepared (PostgreSQL ${artifacts.targetMajorVersion})`);
+
+        if (artifacts.schemaFile) {
+            onProgress(41, 'Removing objects a plain PostgreSQL target cannot create...');
+            await this.adaptSchemaToPlainTarget(artifacts.schemaFile, conn, onLog);
+        }
+    }
+
+    /**
+     * Rewrite the dumped schema so a plain-PostgreSQL target only receives objects it can
+     * actually create. Anything dropped is logged: the operator must know the target lacks a
+     * Supabase-platform object instead of discovering it later at runtime.
+     */
+    private async adaptSchemaToPlainTarget(
+        file: string,
+        conn: PgConnection,
+        onLog: (s: string) => void,
+    ): Promise<void> {
+        const available = await this.psql(conn, ['-t', '-A', '-c', 'SELECT name FROM pg_available_extensions']);
+        if (available.code !== 0) {
+            throw new Error(`Could not list the target's available extensions: ${(available.stderr || available.stdout).trim().slice(0, 300)}`);
+        }
+        const names = available.stdout.split('\n').map((name) => name.trim()).filter(Boolean);
+        const original = await fs.readFile(file, 'utf8');
+        const { sql, skippedExtensions, skippedTriggers } = filterSupabaseOnlyObjects(original, names);
+
+        if (skippedExtensions.length === 0 && skippedTriggers.length === 0) return;
+        await fs.writeFile(file, sql, { mode: 0o600 });
+
+        if (skippedExtensions.length > 0) {
+            onLog(
+                `[adapt] target cannot create extension(s) ${skippedExtensions.join(', ')} — Supabase-platform only; their CREATE/COMMENT/DROP statements were skipped\n`,
+            );
+        }
+        for (const trigger of skippedTriggers) {
+            onLog(`[adapt] skipped a trigger whose function lives in an excluded platform schema: ${trigger}\n`);
+        }
     }
 
     async restore(config: ConnectionConfig, artifacts: MigrationArtifacts, options: MigrationOptions): Promise<void> {
