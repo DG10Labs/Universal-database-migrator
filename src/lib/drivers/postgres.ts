@@ -34,6 +34,79 @@ interface PgConnection {
     sslmode: string;
 }
 
+/** Result of removing objects that a plain-PostgreSQL target can never create. */
+export interface SupabaseTargetFilterResult {
+    sql: string;
+    skippedExtensions: string[];
+    skippedTriggers: string[];
+}
+
+const EXTENSION_STATEMENT = /^\s*(?:CREATE|DROP)\s+EXTENSION\s+(?:IF\s+(?:NOT\s+)?EXISTS\s+)?"?([A-Za-z0-9_.-]+)"?/i;
+const EXTENSION_COMMENT = /^\s*COMMENT\s+ON\s+EXTENSION\s+"?([A-Za-z0-9_.-]+)"?/i;
+const TRIGGER_ON_EXCLUDED_SCHEMA = /^\s*CREATE\s+TRIGGER\s+\S+.*?\bEXECUTE\s+(?:FUNCTION|PROCEDURE)\s+"?([A-Za-z0-9_]+)"?\./i;
+
+/**
+ * Supabase installs extensions that exist only on its platform (pg_net, pg_graphql,
+ * supabase_vault, pg_cron, …). A plain PostgreSQL target cannot create them, and because the
+ * schema restore runs in a single transaction with ON_ERROR_STOP=1, one `CREATE EXTENSION`
+ * failure aborts the whole migration. The same applies to dashboard-created triggers that call
+ * functions in platform-only schemas (e.g. supabase_functions.http_request): the dump excludes
+ * those schemas, so their functions can never exist on the target.
+ *
+ * Strip exactly those statements and report what was dropped — a migration must never silently
+ * pretend the target has an object it does not.
+ */
+export function filterSupabaseOnlyObjects(
+    sql: string,
+    availableExtensions: Iterable<string>,
+): SupabaseTargetFilterResult {
+    const available = new Set(Array.from(availableExtensions, (name) => name.toLowerCase()));
+    const skippedExtensions = new Set<string>();
+    const skippedTriggers: string[] = [];
+    const kept: string[] = [];
+
+    for (const line of sql.split('\n')) {
+        const extension = EXTENSION_STATEMENT.exec(line) ?? EXTENSION_COMMENT.exec(line);
+        if (extension) {
+            const name = extension[1].toLowerCase();
+            if (!available.has(name)) {
+                skippedExtensions.add(name);
+                continue;
+            }
+        }
+        const trigger = TRIGGER_ON_EXCLUDED_SCHEMA.exec(line);
+        if (trigger && SUPABASE_INTERNAL_SCHEMAS.includes(trigger[1].toLowerCase())) {
+            skippedTriggers.push(line.trim());
+            continue;
+        }
+        kept.push(line);
+    }
+
+    return {
+        sql: kept.join('\n'),
+        skippedExtensions: Array.from(skippedExtensions).sort(),
+        skippedTriggers,
+    };
+}
+
+const PREPARED_EXTENSIONS = ['uuid-ossp', 'pgcrypto', 'vector'] as const;
+
+/**
+ * Extensions prepareTarget is allowed to create on the target before the restore.
+ *
+ * Only extensions the source actually has may be created: an extension the source lacks would
+ * sit in the `extensions` schema with no matching `DROP EXTENSION` in the dump, so pg_dump's
+ * `DROP SCHEMA IF EXISTS extensions` fails ("other objects depend on it") and aborts the
+ * single-transaction schema restore. Callers that cannot report the source inventory get the
+ * historical Supabase pair — never pgvector, which the source may not have.
+ */
+export function extensionsToPrepare(sourceExtensions?: Iterable<string>): string[] {
+    const requested = new Set(
+        Array.from(sourceExtensions ?? ['uuid-ossp', 'pgcrypto'], (name) => name.toLowerCase()),
+    );
+    return PREPARED_EXTENSIONS.filter((name) => requested.has(name));
+}
+
 export class PostgresDriver implements IDatabaseDriver {
     /** Build a validated connection object from either a URI or discrete fields. */
     private resolveConnection(config: ConnectionConfig): PgConnection {
@@ -191,6 +264,7 @@ export class PostgresDriver implements IDatabaseDriver {
 
         onProgress(30, 'Reading source server version...');
         const sourceMajorVersion = await this.serverMajorVersion(conn, signal);
+        const sourceExtensions = await this.listSourceExtensions(conn, signal);
         const dumpVersion = await run(pgDump, ['--version']);
         const dumpMajorVersion = parseToolMajor(dumpVersion.stdout || dumpVersion.stderr);
 
@@ -229,7 +303,22 @@ export class PostgresDriver implements IDatabaseDriver {
             throw new CommandError(`pg_dump --data-only failed: ${dataResult.stderr.slice(-800)}`, dataResult, pgDump);
         }
 
-        return { rolesFile, schemaFile, dataFile, tempDir, sourceMajorVersion, dumpMajorVersion };
+        return { rolesFile, schemaFile, dataFile, tempDir, sourceMajorVersion, dumpMajorVersion, sourceExtensions };
+    }
+
+    /**
+     * Extensions installed on the source. prepareTarget must prepare exactly these: creating an
+     * extension the source does not have leaves an object inside the `extensions` schema that no
+     * `DROP EXTENSION` in the dump removes, so pg_dump's `DROP SCHEMA IF EXISTS extensions` fails
+     * with "other objects depend on it" and aborts the schema restore.
+     */
+    private async listSourceExtensions(conn: PgConnection, signal?: AbortSignal): Promise<string[]> {
+        const result = await this.psql(conn, ['-t', '-A', '-c', 'SELECT extname FROM pg_extension ORDER BY 1'], { signal });
+        if (result.code !== 0) return [];
+        return result.stdout
+            .split('\n')
+            .map((name) => name.trim().toLowerCase())
+            .filter(Boolean);
     }
 
     /**
@@ -255,31 +344,78 @@ export class PostgresDriver implements IDatabaseDriver {
         const conn = this.resolveConnection(config);
 
         onProgress(38, 'Preparing target: platform roles and extensions...');
-        const sql = `
-DO $$
+        const prepared = extensionsToPrepare(artifacts.sourceExtensions);
+        const required = prepared.filter((name) => name !== 'vector');
+        const optional = prepared.filter((name) => name === 'vector');
+        const statements = [
+            `DO $$
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN CREATE ROLE anon NOLOGIN NOINHERIT; END IF;
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN CREATE ROLE authenticated NOLOGIN NOINHERIT; END IF;
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN CREATE ROLE service_role NOLOGIN NOINHERIT BYPASSRLS; END IF;
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticator') THEN CREATE ROLE authenticator NOLOGIN NOINHERIT; END IF;
 END
-$$;
-CREATE SCHEMA IF NOT EXISTS extensions;
-CREATE EXTENSION IF NOT EXISTS "uuid-ossp" WITH SCHEMA extensions;
-CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA extensions;
-`;
-        const result = await this.psql(conn, ['-v', 'ON_ERROR_STOP=1', '-c', sql], { signal, onLog });
+$$;`,
+        ];
+        if (required.length > 0) {
+            statements.push('CREATE SCHEMA IF NOT EXISTS extensions;');
+            for (const name of required) {
+                statements.push(`CREATE EXTENSION IF NOT EXISTS "${name}" WITH SCHEMA extensions;`);
+            }
+        }
+        const result = await this.psql(conn, ['-v', 'ON_ERROR_STOP=1', '-c', statements.join('\n')], { signal, onLog });
         if (result.code !== 0) {
             throw new Error(`Failed to prepare target roles/extensions: ${(result.stderr || result.stdout).trim().slice(0, 800)}`);
         }
-        // pgvector is optional; the target image usually has it, a stock PG does not.
-        const vector = await this.psql(conn, ['-c', 'CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA extensions'], { signal });
-        if (vector.code !== 0) {
-            onLog('[prepare] pgvector extension not available on target — continuing without it\n');
+        onLog(`[prepare] extensions prepared: ${prepared.length > 0 ? prepared.join(', ') : 'none (source has none to prepare)'}\n`);
+
+        // pgvector is optional and only prepared when the source has it; the target image may
+        // have the extension, a stock PostgreSQL does not.
+        for (const name of optional) {
+            const created = await this.psql(conn, ['-c', `CREATE SCHEMA IF NOT EXISTS extensions; CREATE EXTENSION IF NOT EXISTS "${name}" WITH SCHEMA extensions`], { signal });
+            if (created.code !== 0) {
+                onLog(`[prepare] ${name} extension not available on target — continuing without it\n`);
+            }
         }
 
         artifacts.targetMajorVersion = await this.serverMajorVersion(conn, signal);
         onProgress(40, `Target prepared (PostgreSQL ${artifacts.targetMajorVersion})`);
+
+        if (artifacts.schemaFile) {
+            onProgress(41, 'Removing objects a plain PostgreSQL target cannot create...');
+            await this.adaptSchemaToPlainTarget(artifacts.schemaFile, conn, onLog);
+        }
+    }
+
+    /**
+     * Rewrite the dumped schema so a plain-PostgreSQL target only receives objects it can
+     * actually create. Anything dropped is logged: the operator must know the target lacks a
+     * Supabase-platform object instead of discovering it later at runtime.
+     */
+    private async adaptSchemaToPlainTarget(
+        file: string,
+        conn: PgConnection,
+        onLog: (s: string) => void,
+    ): Promise<void> {
+        const available = await this.psql(conn, ['-t', '-A', '-c', 'SELECT name FROM pg_available_extensions']);
+        if (available.code !== 0) {
+            throw new Error(`Could not list the target's available extensions: ${(available.stderr || available.stdout).trim().slice(0, 300)}`);
+        }
+        const names = available.stdout.split('\n').map((name) => name.trim()).filter(Boolean);
+        const original = await fs.readFile(file, 'utf8');
+        const { sql, skippedExtensions, skippedTriggers } = filterSupabaseOnlyObjects(original, names);
+
+        if (skippedExtensions.length === 0 && skippedTriggers.length === 0) return;
+        await fs.writeFile(file, sql, { mode: 0o600 });
+
+        if (skippedExtensions.length > 0) {
+            onLog(
+                `[adapt] target cannot create extension(s) ${skippedExtensions.join(', ')} — Supabase-platform only; their CREATE/COMMENT/DROP statements were skipped\n`,
+            );
+        }
+        for (const trigger of skippedTriggers) {
+            onLog(`[adapt] skipped a trigger whose function lives in an excluded platform schema: ${trigger}\n`);
+        }
     }
 
     async restore(config: ConnectionConfig, artifacts: MigrationArtifacts, options: MigrationOptions): Promise<void> {
